@@ -60,6 +60,7 @@ from agents.critic_agent import CriticAgent
 from agents.retriever_agent import RetrieverAgent
 from agents.vanilla_agent import VanillaAgent
 from agents.polish_agent import PolishAgent
+import monitoring_web
 from utils import config
 from utils.paperviz_processor import PaperVizProcessor
 
@@ -120,6 +121,7 @@ def create_sample_inputs(method_content, caption, aspect_ratio="16:9", num_copie
 async def process_parallel_candidates(
     data_list, exp_mode="dev_planner_critic", retrieval_setting="auto",
     main_model_name="", image_gen_model_name="",
+    monitor_run_id=None,
 ):
     exp_config = config.ExpConfig(
         dataset_name="Demo",
@@ -139,6 +141,7 @@ async def process_parallel_candidates(
         critic_agent=CriticAgent(exp_config=exp_config),
         retriever_agent=RetrieverAgent(exp_config=exp_config),
         polish_agent=PolishAgent(exp_config=exp_config),
+        status_callback=monitoring_web.build_status_callback(monitor_run_id) if monitor_run_id else None,
     )
     results = []
     async for result_data in processor.process_queries_batch(data_list, max_concurrent=10, do_eval=False):
@@ -478,6 +481,9 @@ def build_app():
                 <a href="https://arxiv.org/abs/2601.23265" target="_blank" class="header-link-btn">
                     &#128196; Paper
                 </a>
+                <a href="http://127.0.0.1:7861" target="_blank" class="header-link-btn">
+                    &#128200; Monitor
+                </a>
                 <a href="https://github.com/dwzhu-pku/PaperBanana" target="_blank" class="header-link-btn">
                     &#128187; GitHub
                 </a>
@@ -662,8 +668,21 @@ def build_app():
                     n_cands = int(n_cands)
                     max_rounds = int(max_rounds)
                     timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+                    run_id = monitoring_web.start_generation_run(
+                        caption=caption_text,
+                        method_text=method_text,
+                        pipeline_mode=pipe_mode,
+                        retrieval_setting=ret_setting,
+                        num_candidates=n_cands,
+                        aspect_ratio=ar,
+                        max_critic_rounds=max_rounds,
+                        main_model_name=m_model,
+                        image_gen_model_name=img_model,
+                        figure_size=figure_size,
+                    )
 
                     progress(0, desc="Preparing inputs...")
+                    monitoring_web.update_run_phase(run_id, "Preparing inputs")
                     input_data = create_sample_inputs(
                         method_content=method_text, caption=caption_text,
                         aspect_ratio=ar, num_copies=n_cands, max_critic_rounds=max_rounds,
@@ -671,19 +690,24 @@ def build_app():
                     params = {"figure_size": figure_size}
 
                     progress(0.1, desc=f"Generating {n_cands} candidates in parallel...")
+                    monitoring_web.update_run_phase(run_id, f"Generating {n_cands} candidates in parallel")
+                    loop = asyncio.new_event_loop()
                     try:
-                        loop = asyncio.new_event_loop()
                         results = loop.run_until_complete(
                             process_parallel_candidates(
                                 input_data, exp_mode=pipe_mode, retrieval_setting=ret_setting,
                                 main_model_name=m_model, image_gen_model_name=img_model,
+                                monitor_run_id=run_id,
                             )
                         )
-                        loop.close()
                     except Exception as e:
+                        monitoring_web.mark_run_failed(run_id, f"Generation failed: {e}")
                         raise gr.Error(f"Generation failed: {e}")
+                    finally:
+                        loop.close()
 
                     progress(0.9, desc="Saving results...")
+                    monitoring_web.update_run_phase(run_id, "Saving results")
 
                     # Save JSON
                     results_dir = Path(__file__).parent / "results" / "demo"
@@ -738,6 +762,12 @@ def build_app():
                     if json_filename and Path(str(json_filename)).exists():
                         status += f" JSON saved to {Path(str(json_filename)).name}."
 
+                    monitoring_web.mark_run_completed(
+                        run_id,
+                        generated_candidates=len(results),
+                        json_filename=str(json_filename) if json_filename else None,
+                        zip_filename=str(zip_path) if zip_path else None,
+                    )
                     progress(1.0, desc="Done!")
                     return (
                         gallery_images,       # results_gallery
@@ -848,6 +878,7 @@ def build_app():
 # Entry point
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
+    monitoring_web.launch_monitor_server(port=7861)
     app = build_app()
     app.launch(
         server_port=7860,
