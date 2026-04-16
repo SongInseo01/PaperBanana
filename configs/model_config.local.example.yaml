@@ -1,0 +1,46 @@
+# Example config for running the PaperBanana text-side pipeline against a local
+# OpenAI-compatible VLM server such as vLLM + Qwen3.5.
+#
+# Phase 1 scope:
+# - main_model_name is local
+# - image_gen_model_name is still remote unless you replace it with a local
+#   image backend in a follow-up patch
+
+defaults:
+  main_model_name: "local/Qwen/Qwen3.5-9B"
+  image_gen_model_name: "local/best"
+
+api_keys:
+  google_api_key: ""
+  openai_api_key: ""
+  anthropic_api_key: ""
+  openrouter_api_key: ""
+
+local:
+  vlm_base_url: "http://127.0.0.1:8000/v1"
+  vlm_api_key: "EMPTY"
+  vlm_model_id: "Qwen/Qwen3.5-9B"
+  enable_thinking: false
+  max_model_len: 16384
+  max_output_tokens: 4096
+
+local_image:
+  draft_model_id: "stabilityai/stable-diffusion-3.5-large"
+  edit_model_id: "black-forest-labs/FLUX.1-Kontext-dev"
+  draft_fallback_model_id: "stabilityai/stable-diffusion-xl-base-1.0"
+  edit_fallback_model_id: "diffusers/sdxl-instructpix2pix-768"
+  huggingface_token: ""
+  device: "cuda"
+  dtype: "bfloat16"
+  default_size: "2k"
+  draft_num_inference_steps: 32
+  draft_guidance_scale: 4.5
+  edit_num_inference_steps: 28
+  edit_guidance_scale: 2.5
+  edit_image_guidance_scale: 1.5
+  max_sequence_length: 512
+  cpu_offload: false
+  attention_slicing: false
+  vae_slicing: false
+  vae_tiling: false
+  keep_warm_pipelines: true

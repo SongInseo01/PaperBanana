@@ -14,3 +14,8 @@ python-dotenv
 pyyaml
 google-auth
 huggingface_hub
+git+https://github.com/huggingface/diffusers.git
+transformers
+accelerate
+safetensors
+sentencepiece

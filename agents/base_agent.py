@@ -33,10 +33,25 @@ class BaseAgent(ABC):
         model_name: str = "",
         system_prompt: str = "",
         exp_config: "ExpConfig" = None,
+        status_callback=None,
     ):
         self.model_name = model_name
         self.system_prompt = system_prompt
         self.exp_config = exp_config
+        self.status_callback = status_callback
+
+    def _candidate_id(self, data: Dict[str, Any]) -> Any:
+        return data.get("candidate_id", data.get("filename", "unknown"))
+
+    def _emit_status(self, event_name: str, data: Dict[str, Any] | None = None, **payload) -> None:
+        if self.status_callback is None:
+            return
+        if data is not None and "candidate_id" not in payload:
+            payload["candidate_id"] = self._candidate_id(data)
+        try:
+            self.status_callback(event_name, **payload)
+        except Exception as exc:
+            print(f"[AgentStatus] failed to emit {event_name}: {exc}")
 
     @abstractmethod
     async def process(self, data: Dict[str, Any], **kwargs) -> Dict[str, Any]:

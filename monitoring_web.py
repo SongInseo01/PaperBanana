@@ -94,6 +94,8 @@ class MonitorStore:
                 "progress_percent": 0,
                 "completed_stages": [],
                 "completed_stage_ids": [],
+                "live_detail": {},
+                "detail_log": [],
                 "updated_at": now,
             }
 
@@ -287,10 +289,48 @@ class MonitorStore:
                 total_count = _safe_int(payload.get("total_count"))
                 run["summary"]["message"] = f"{completed_count}/{total_count} candidates finished"
 
+            elif event_name in ("detail_update", "backend_detail", "backend_progress"):
+                candidate = self._ensure_candidate_locked(run, payload.get("candidate_id"))
+                live_detail = {
+                    "kind": payload.get("detail_kind", payload.get("backend_kind", "detail")),
+                    "stage": payload.get("stage_label", payload.get("stage", candidate.get("current_stage"))),
+                    "model": payload.get("backend_model") or payload.get("model"),
+                    "backend_kind": payload.get("backend_kind"),
+                    "message": payload.get("message", ""),
+                    "percent": payload.get("percent"),
+                    "step": payload.get("step"),
+                    "total_steps": payload.get("total_steps"),
+                    "prompt_chars": payload.get("prompt_chars"),
+                    "reference_count": payload.get("reference_count"),
+                    "has_image": payload.get("has_image"),
+                    "gpu_memory_allocated_gb": payload.get("gpu_memory_allocated_gb"),
+                    "gpu_memory_reserved_gb": payload.get("gpu_memory_reserved_gb"),
+                    "updated_at": now,
+                }
+                candidate["live_detail"] = live_detail
+                candidate["updated_at"] = now
+                if event_name == "backend_progress" and payload.get("percent") is not None:
+                    candidate["current_message"] = payload.get("message", candidate["current_message"])
+                    total_steps = max(1, _safe_int(candidate.get("total_steps_estimate"), 1))
+                    completed_steps = _safe_int(candidate.get("completed_steps"), 0)
+                    fractional = max(0.0, min(1.0, float(payload.get("percent", 0)) / 100.0))
+                    candidate["progress_percent"] = max(
+                        candidate.get("progress_percent", 0),
+                        min(99, round(((completed_steps + fractional) / total_steps) * 100)),
+                    )
+                if payload.get("message"):
+                    candidate["detail_log"].insert(0, {
+                        "timestamp": now,
+                        "message": payload.get("message"),
+                        "kind": live_detail["kind"],
+                        "model": live_detail["model"],
+                    })
+                    candidate["detail_log"] = candidate["detail_log"][:8]
+
             self._refresh_run_summary_locked(run)
 
         event_message = payload.get("message")
-        if event_message:
+        if event_message and event_name != "backend_progress":
             self._append_event(
                 run_id,
                 event_message,
@@ -344,6 +384,8 @@ class MonitorStore:
                 "progress_percent": 0,
                 "completed_stages": [],
                 "completed_stage_ids": [],
+                "live_detail": {},
+                "detail_log": [],
                 "updated_at": _iso_now(),
             }
         return run["candidates"][key]
@@ -646,6 +688,11 @@ _MONITOR_PAGE_HTML = """<!doctype html>
       border-radius: 16px;
       padding: 16px;
       background: #fff;
+      box-shadow: inset 0 1px 0 rgba(255,255,255,0.5);
+    }
+    .candidate-card.running {
+      border-color: #bfdbfe;
+      background: linear-gradient(180deg, #ffffff 0%, #f8fbff 100%);
     }
     .candidate-head {
       display: flex;
@@ -664,6 +711,76 @@ _MONITOR_PAGE_HTML = """<!doctype html>
       padding: 5px 10px;
       border-radius: 999px;
       background: #f3f4f6;
+    }
+    .detail-card {
+      margin-top: 12px;
+      border: 1px solid #dbeafe;
+      background: #f8fbff;
+      border-radius: 14px;
+      padding: 12px;
+    }
+    .detail-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 6px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .detail-title {
+      font-weight: 800;
+      color: #1e3a8a;
+    }
+    .subprogress-shell {
+      margin: 10px 0 6px;
+      height: 8px;
+      background: #e5edff;
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .subprogress-bar {
+      height: 100%;
+      background: linear-gradient(90deg, #2563eb, #0f766e);
+      width: 0%;
+      transition: width 0.2s linear;
+    }
+    .meta-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+      margin-top: 8px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .mini-log {
+      margin-top: 10px;
+      display: grid;
+      gap: 6px;
+      font-size: 12px;
+      color: #475569;
+    }
+    .mini-log-item {
+      border-top: 1px dashed #dbeafe;
+      padding-top: 6px;
+    }
+    .live-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .pulse-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 999px;
+      background: #16a34a;
+      box-shadow: 0 0 0 rgba(22, 163, 74, 0.4);
+      animation: pulse 1.2s infinite;
+    }
+    @keyframes pulse {
+      0% { box-shadow: 0 0 0 0 rgba(22, 163, 74, 0.45); }
+      70% { box-shadow: 0 0 0 10px rgba(22, 163, 74, 0); }
+      100% { box-shadow: 0 0 0 0 rgba(22, 163, 74, 0); }
     }
     .pill-row {
       display: flex;
@@ -723,6 +840,9 @@ _MONITOR_PAGE_HTML = """<!doctype html>
       <div class="badge-row">
         <div class="badge" id="server-started">Server ready</div>
         <div class="badge" id="active-run-badge">No active run</div>
+        <div class="badge">
+          <span class="live-badge"><span class="pulse-dot"></span><span id="refresh-state">Live</span></span>
+        </div>
       </div>
     </div>
 
@@ -810,6 +930,14 @@ _MONITOR_PAGE_HTML = """<!doctype html>
               <div class="value" id="started-at"></div>
             </div>
             <div class="field">
+              <label>Elapsed</label>
+              <div class="value" id="elapsed-time"></div>
+            </div>
+            <div class="field">
+              <label>Last Update</label>
+              <div class="value" id="last-updated"></div>
+            </div>
+            <div class="field">
               <label>Finished</label>
               <div class="value" id="finished-at"></div>
             </div>
@@ -836,12 +964,39 @@ _MONITOR_PAGE_HTML = """<!doctype html>
   <script>
     const runSelector = document.getElementById("run-selector");
     let selectedRunId = null;
+    const REFRESH_MS = 350;
 
     function fmtTs(value) {
       if (!value) return "—";
       const date = new Date(value);
       if (Number.isNaN(date.getTime())) return value;
       return date.toLocaleString();
+    }
+
+    function fmtAge(value) {
+      if (!value) return "—";
+      const ms = Date.now() - new Date(value).getTime();
+      if (!Number.isFinite(ms) || ms < 0) return "—";
+      const seconds = Math.floor(ms / 1000);
+      if (seconds < 60) return `${seconds}s ago`;
+      const minutes = Math.floor(seconds / 60);
+      if (minutes < 60) return `${minutes}m ${seconds % 60}s ago`;
+      const hours = Math.floor(minutes / 60);
+      return `${hours}h ${minutes % 60}m ago`;
+    }
+
+    function fmtElapsed(startedAt, finishedAt) {
+      if (!startedAt) return "—";
+      const endMs = finishedAt ? new Date(finishedAt).getTime() : Date.now();
+      const startMs = new Date(startedAt).getTime();
+      const ms = endMs - startMs;
+      if (!Number.isFinite(ms) || ms < 0) return "—";
+      const seconds = Math.floor(ms / 1000);
+      if (seconds < 60) return `${seconds}s`;
+      const minutes = Math.floor(seconds / 60);
+      if (minutes < 60) return `${minutes}m ${seconds % 60}s`;
+      const hours = Math.floor(minutes / 60);
+      return `${hours}h ${minutes % 60}m`;
     }
 
     function escapeHtml(value) {
@@ -862,6 +1017,11 @@ _MONITOR_PAGE_HTML = """<!doctype html>
 
     function setText(id, value) {
       document.getElementById(id).textContent = value ?? "—";
+    }
+
+    function fmtMetric(label, value) {
+      if (value === null || value === undefined || value === "") return "";
+      return `<div><strong>${escapeHtml(label)}:</strong> ${escapeHtml(value)}</div>`;
     }
 
     function renderRunList(state) {
@@ -896,11 +1056,27 @@ _MONITOR_PAGE_HTML = """<!doctype html>
       grid.innerHTML = candidates.map((candidate) => {
         const status = candidate.status || "pending";
         const progress = candidate.progress_percent || 0;
+        const live = candidate.live_detail || {};
+        const livePercent = live.percent ?? null;
         const pills = (candidate.completed_stages || []).map((stage) => {
           return `<span class="pill">${escapeHtml(stage)}</span>`;
         }).join("");
+        const detailMetrics = [
+          fmtMetric("Kind", live.backend_kind || live.kind),
+          fmtMetric("Model", live.model),
+          fmtMetric("Step", live.step && live.total_steps ? `${live.step}/${live.total_steps}` : ""),
+          fmtMetric("Prompt", live.prompt_chars ? `${live.prompt_chars} chars` : ""),
+          fmtMetric("Refs", live.reference_count),
+          fmtMetric("Image Input", live.has_image === undefined ? "" : (live.has_image ? "yes" : "no")),
+          fmtMetric("GPU Alloc", live.gpu_memory_allocated_gb ? `${live.gpu_memory_allocated_gb} GB` : ""),
+          fmtMetric("GPU Reserved", live.gpu_memory_reserved_gb ? `${live.gpu_memory_reserved_gb} GB` : ""),
+        ].filter(Boolean).join("");
+        const detailLog = (candidate.detail_log || []).slice(0, 3).map((item) => {
+          const meta = [item.kind, item.model].filter(Boolean).join(" · ");
+          return `<div class="mini-log-item">${meta ? `<div style="color:#94a3b8;">${escapeHtml(meta)}</div>` : ""}<div>${escapeHtml(item.message || "")}</div></div>`;
+        }).join("");
         return `
-          <div class="candidate-card">
+          <div class="candidate-card ${status}">
             <div class="candidate-head">
               <div class="candidate-title">Candidate ${escapeHtml(candidate.candidate_id)}</div>
               <div class="candidate-status ${statusClass(status)}">${escapeHtml(status)}</div>
@@ -911,6 +1087,19 @@ _MONITOR_PAGE_HTML = """<!doctype html>
               <div class="progress-bar" style="width:${progress}%;"></div>
             </div>
             <div style="font-size:12px; color:#6b7280;">${progress}% complete</div>
+            <div class="detail-card">
+              <div class="detail-head">
+                <div class="detail-title">Live Model Activity</div>
+                <div>${fmtTs(live.updated_at)} · ${fmtAge(live.updated_at)}</div>
+              </div>
+              <div>${escapeHtml(live.message || "Waiting for model-side activity")}</div>
+              ${livePercent !== null ? `
+                <div class="subprogress-shell"><div class="subprogress-bar" style="width:${livePercent}%;"></div></div>
+                <div style="font-size:12px; color:#6b7280;">${escapeHtml(String(livePercent))}% of active backend task</div>
+              ` : ""}
+              ${detailMetrics ? `<div class="meta-grid">${detailMetrics}</div>` : ""}
+              ${detailLog ? `<div class="mini-log">${detailLog}</div>` : ""}
+            </div>
             <div class="pill-row">${pills || "<span class='pill'>No completed stages yet</span>"}</div>
           </div>
         `;
@@ -941,7 +1130,10 @@ _MONITOR_PAGE_HTML = """<!doctype html>
     function renderState(state) {
       document.getElementById("server-started").textContent = `Started ${fmtTs(state.server_started_at)}`;
       const activeBadge = document.getElementById("active-run-badge");
-      activeBadge.textContent = state.active_run_id ? `Active ${state.active_run_id}` : "No active run";
+      const activeRun = state.active_run_id ? state.runs?.[state.active_run_id] : null;
+      activeBadge.textContent = activeRun
+        ? `Active ${state.active_run_id} · ${fmtElapsed(activeRun.started_at, activeRun.finished_at)}`
+        : "No active run";
 
       renderRunList(state);
 
@@ -969,6 +1161,8 @@ _MONITOR_PAGE_HTML = """<!doctype html>
       setText("completed-candidates", `${run.summary?.completed_candidates || 0} / ${run.summary?.total_candidates || 0}`);
       setText("active-candidates", run.summary?.active_candidates || 0);
       setText("started-at", fmtTs(run.started_at));
+      setText("elapsed-time", fmtElapsed(run.started_at, run.finished_at));
+      setText("last-updated", fmtAge(run.updated_at));
       setText("finished-at", fmtTs(run.finished_at));
       setText("retrieval-message", run.retrieval?.message);
       document.getElementById("overall-progress").style.width = `${run.summary?.overall_percent || 0}%`;
@@ -982,8 +1176,10 @@ _MONITOR_PAGE_HTML = """<!doctype html>
         const response = await fetch("/api/state", { cache: "no-store" });
         const state = await response.json();
         renderState(state);
+        setText("refresh-state", `Live · ${REFRESH_MS}ms poll`);
       } catch (error) {
         console.error("Monitor refresh failed", error);
+        setText("refresh-state", "Disconnected");
       }
     }
 
@@ -993,7 +1189,7 @@ _MONITOR_PAGE_HTML = """<!doctype html>
     });
 
     refresh();
-    setInterval(refresh, 1000);
+    setInterval(refresh, REFRESH_MS);
   </script>
 </body>
 </html>

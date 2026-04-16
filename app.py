@@ -22,6 +22,7 @@ import asyncio
 import base64
 import json
 import zipfile
+import threading
 from io import BytesIO
 from PIL import Image
 from pathlib import Path
@@ -61,7 +62,7 @@ from agents.retriever_agent import RetrieverAgent
 from agents.vanilla_agent import VanillaAgent
 from agents.polish_agent import PolishAgent
 import monitoring_web
-from utils import config
+from utils import config, local_image_backends
 from utils.paperviz_processor import PaperVizProcessor
 
 model_config_data = {}
@@ -75,6 +76,42 @@ def get_config_val(section, key, env_var, default=""):
     if not val and section in model_config_data:
         val = model_config_data[section].get(key)
     return val or default
+
+
+class AsyncRuntimeRunner:
+    def __init__(self) -> None:
+        self._loop = None
+        self._thread = None
+        self._ready = threading.Event()
+        self._lock = threading.Lock()
+
+    def _thread_main(self) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        self._ready.set()
+        loop.run_forever()
+
+    def _ensure_started(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._ready.clear()
+            self._thread = threading.Thread(
+                target=self._thread_main,
+                name="paperbanana-app-async-runtime",
+                daemon=True,
+            )
+            self._thread.start()
+        self._ready.wait()
+
+    def run(self, coro):
+        self._ensure_started()
+        future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        return future.result()
+
+
+ASYNC_RUNTIME = AsyncRuntimeRunner()
 
 
 # ---------------------------------------------------------------------------
@@ -123,6 +160,7 @@ async def process_parallel_candidates(
     main_model_name="", image_gen_model_name="",
     monitor_run_id=None,
 ):
+    status_callback = monitoring_web.build_status_callback(monitor_run_id) if monitor_run_id else None
     exp_config = config.ExpConfig(
         dataset_name="Demo",
         split_name="demo",
@@ -134,17 +172,18 @@ async def process_parallel_candidates(
     )
     processor = PaperVizProcessor(
         exp_config=exp_config,
-        vanilla_agent=VanillaAgent(exp_config=exp_config),
-        planner_agent=PlannerAgent(exp_config=exp_config),
-        visualizer_agent=VisualizerAgent(exp_config=exp_config),
-        stylist_agent=StylistAgent(exp_config=exp_config),
-        critic_agent=CriticAgent(exp_config=exp_config),
-        retriever_agent=RetrieverAgent(exp_config=exp_config),
-        polish_agent=PolishAgent(exp_config=exp_config),
-        status_callback=monitoring_web.build_status_callback(monitor_run_id) if monitor_run_id else None,
+        vanilla_agent=VanillaAgent(exp_config=exp_config, status_callback=status_callback),
+        planner_agent=PlannerAgent(exp_config=exp_config, status_callback=status_callback),
+        visualizer_agent=VisualizerAgent(exp_config=exp_config, status_callback=status_callback),
+        stylist_agent=StylistAgent(exp_config=exp_config, status_callback=status_callback),
+        critic_agent=CriticAgent(exp_config=exp_config, status_callback=status_callback),
+        retriever_agent=RetrieverAgent(exp_config=exp_config, status_callback=status_callback),
+        polish_agent=PolishAgent(exp_config=exp_config, status_callback=status_callback),
+        status_callback=status_callback,
     )
     results = []
-    async for result_data in processor.process_queries_batch(data_list, max_concurrent=10, do_eval=False):
+    max_concurrent = 1 if local_image_backends.is_local_image_model(image_gen_model_name) else 10
+    async for result_data in processor.process_queries_batch(data_list, max_concurrent=max_concurrent, do_eval=False):
         results.append(result_data)
     return results
 
@@ -152,6 +191,23 @@ async def process_parallel_candidates(
 async def refine_image_with_nanoviz(image_bytes, edit_prompt, aspect_ratio="21:9", image_size="2K"):
     image_model = get_config_val("defaults", "image_gen_model_name", "IMAGE_GEN_MODEL_NAME", "")
     image_b64 = base64.b64encode(image_bytes).decode("utf-8")
+
+    if local_image_backends.is_local_image_model(image_model):
+        try:
+            result_b64 = await local_image_backends.render_local_image_b64_async(
+                edit_prompt,
+                aspect_ratio=aspect_ratio,
+                image_size=image_size,
+                source_image_b64=image_b64,
+                progress_context={
+                    "stage": "refine_local_image",
+                    "stage_label": "Refine Image",
+                    "detail_kind": "image_model",
+                },
+            )
+            return base64.b64decode(result_b64), "Image refined successfully! (via local FLUX Kontext)"
+        except Exception as e:
+            return None, f"Local image refine error: {str(e)}"
 
     # Path 1: OpenRouter
     try:
@@ -233,7 +289,8 @@ def get_evolution_stages(result, exp_mode):
         if k in result and result[k]:
             stages.append({"name": "Stylist", "image_key": k, "desc_key": f"target_{task_name}_stylist_desc0", "description": "Stylistically refined"})
     # Critic rounds
-    for r in range(4):
+    max_rounds = int(result.get("max_critic_rounds", 5))
+    for r in range(max_rounds):
         k = f"target_{task_name}_critic_desc{r}_base64_jpg"
         if k in result and result[k]:
             stages.append({
@@ -251,7 +308,8 @@ def get_final_image(result, exp_mode):
     task_name = "diagram"
     final_key = None
     final_desc_key = None
-    for r in range(3, -1, -1):
+    max_rounds = int(result.get("max_critic_rounds", 5))
+    for r in range(max_rounds - 1, -1, -1):
         k = f"target_{task_name}_critic_desc{r}_base64_jpg"
         if k in result and result[k]:
             final_key = k
@@ -496,7 +554,8 @@ def build_app():
         # ================================================================
         with gr.Accordion("API Keys", open=False):
             gr.Markdown(
-                "**You do not need both keys.** Fill **at least one**: **OpenRouter** *or* **Google (Gemini)**. "
+                "**Remote API keys are optional.** Fill **OpenRouter** or **Google (Gemini)** if you use hosted models. "
+                "If you use a local vLLM server, leave them empty and configure `local.vlm_base_url` in `configs/model_config.yaml`. "
                 "If both are set, OpenRouter is preferred for automatic routing when available."
             )
             with gr.Row():
@@ -520,8 +579,8 @@ def build_app():
                 if initialized:
                     return f"Clients initialized: {', '.join(initialized)}."
                 return (
-                    "Warning: no API clients could be initialized. "
-                    "Enter at least one key—OpenRouter or Google (Gemini)."
+                    "Warning: no model clients could be initialized. "
+                    "Enter a remote key or configure local.vlm_base_url."
                 )
 
             apply_keys_btn = gr.Button("Apply Keys", size="sm")
@@ -585,12 +644,12 @@ def build_app():
                         )
                         main_model_name = gr.Textbox(
                             label="Model Name",
-                            info="Model name to use for reasoning",
+                            info="Model for retrieval/planning/critic. Example: local/Qwen/Qwen3.5-9B",
                             value=default_main_model,
                         )
                         image_model_name = gr.Textbox(
                             label="Image Generation Model",
-                            info="Model for generating diagram images",
+                            info="Use `local/best` for local SD3.5 draft + FLUX Kontext edits",
                             value=default_image_model,
                         )
                         save_results = gr.Dropdown(
@@ -691,9 +750,8 @@ def build_app():
 
                     progress(0.1, desc=f"Generating {n_cands} candidates in parallel...")
                     monitoring_web.update_run_phase(run_id, f"Generating {n_cands} candidates in parallel")
-                    loop = asyncio.new_event_loop()
                     try:
-                        results = loop.run_until_complete(
+                        results = ASYNC_RUNTIME.run(
                             process_parallel_candidates(
                                 input_data, exp_mode=pipe_mode, retrieval_setting=ret_setting,
                                 main_model_name=m_model, image_gen_model_name=img_model,
@@ -703,8 +761,6 @@ def build_app():
                     except Exception as e:
                         monitoring_web.mark_run_failed(run_id, f"Generation failed: {e}")
                         raise gr.Error(f"Generation failed: {e}")
-                    finally:
-                        loop.close()
 
                     progress(0.9, desc="Saving results...")
                     monitoring_web.update_run_phase(run_id, "Saving results")
@@ -830,15 +886,12 @@ def build_app():
                     pil_img.save(buf, format="JPEG")
                     image_bytes = buf.getvalue()
 
-                    loop = asyncio.new_event_loop()
                     try:
-                        refined_bytes, msg = loop.run_until_complete(
+                        refined_bytes, msg = ASYNC_RUNTIME.run(
                             refine_image_with_nanoviz(image_bytes, prompt, aspect_ratio=ar, image_size=resolution)
                         )
                     except Exception as e:
                         raise gr.Error(f"Refinement error: {e}")
-                    finally:
-                        loop.close()
 
                     if not refined_bytes:
                         raise gr.Error(msg)
@@ -879,6 +932,10 @@ def build_app():
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
     monitoring_web.launch_monitor_server(port=7861)
+    startup_image_model = get_config_val("defaults", "image_gen_model_name", "IMAGE_GEN_MODEL_NAME", "")
+    if local_image_backends.is_local_image_model(startup_image_model):
+        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+        local_image_backends.preload_local_pipelines_async()
     app = build_app()
     app.launch(
         server_port=7860,

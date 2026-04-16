@@ -158,6 +158,16 @@ class RetrieverAgent(BaseAgent):
         
         user_prompt += f"Now, based on the Target Input and the Candidate Pool, {cfg['instruction_suffix']}"
         content_list = [{"type": "text", "text": user_prompt}]
+
+        self._emit_status(
+            "detail_update",
+            data,
+            detail_kind="text_model",
+            stage="Retriever",
+            model=self.model_name,
+            message=f"Ranking {len(candidate_pool)} references with {self.model_name}",
+            prompt_chars=len(user_prompt),
+        )
         
         response_list = await generation_utils.call_model_with_retry_async(
             model_name=self.model_name,
@@ -174,6 +184,15 @@ class RetrieverAgent(BaseAgent):
         
         # Parse the retrieval result (migrated from get_references.py)
         raw_response = response_list[0].strip()
+        self._emit_status(
+            "detail_update",
+            data,
+            detail_kind="text_model",
+            stage="Retriever",
+            model=self.model_name,
+            message="Retriever completed ranking",
+            prompt_chars=len(user_prompt),
+        )
         return self._parse_retrieval_result(raw_response, cfg["task_name"])
     
     def _parse_retrieval_result(self, raw_response: str, task_name: str) -> list:
@@ -336,4 +355,3 @@ Provide your output strictly in the following JSON format, containing only the *
   ]
 }```
 """
-

@@ -23,7 +23,7 @@ import base64, io, asyncio, re
 import matplotlib.pyplot as plt
 from PIL import Image
 
-from utils import generation_utils, image_utils
+from utils import generation_utils, image_utils, local_image_backends
 from .base_agent import BaseAgent
 
 
@@ -103,6 +103,26 @@ class VisualizerAgent(BaseAgent):
         if self.process_executor:
             self.process_executor.shutdown(wait=True)
 
+    def _resolve_local_source_image_b64(self, data: Dict[str, Any], desc_key: str, task_name: str) -> str | None:
+        if desc_key == f"target_{task_name}_stylist_desc0":
+            return data.get(f"target_{task_name}_desc0_base64_jpg")
+
+        critic_prefix = f"target_{task_name}_critic_desc"
+        if desc_key.startswith(critic_prefix):
+            round_idx = int(desc_key.split("critic_desc", 1)[1])
+            if round_idx > 0:
+                previous_round_key = f"target_{task_name}_critic_desc{round_idx - 1}_base64_jpg"
+                if data.get(previous_round_key):
+                    return data[previous_round_key]
+            stylist_key = f"target_{task_name}_stylist_desc0_base64_jpg"
+            if data.get(stylist_key):
+                return data[stylist_key]
+            planner_key = f"target_{task_name}_desc0_base64_jpg"
+            if data.get(planner_key):
+                return data[planner_key]
+
+        return None
+
     async def process(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """
         Unified processing method that works for both diagram and plot tasks.
@@ -119,7 +139,8 @@ class VisualizerAgent(BaseAgent):
             if key in data and f"{key}_base64_jpg" not in data:
                 desc_keys_to_process.append(key)
         
-        for round_idx in range(3):
+        max_critic_rounds = int(data.get("max_critic_rounds", 5))
+        for round_idx in range(max_critic_rounds):
             key = f"target_{task_name}_critic_desc{round_idx}"
             if key in data and f"{key}_base64_jpg" not in data:
                 critic_suggestions_key = f"target_{task_name}_critic_suggestions{round_idx}"
@@ -155,7 +176,25 @@ class VisualizerAgent(BaseAgent):
                 aspect_ratio = data["additional_info"]["rounded_ratio"]
 
             if cfg["use_image_generation"]:
-                if "gpt-image" in self.model_name:
+                if local_image_backends.is_local_image_model(self.model_name):
+                    source_image_b64 = self._resolve_local_source_image_b64(data, desc_key, task_name)
+                    stage_label = desc_key.replace(f"target_{task_name}_", "").replace("_", " ")
+                    response_list = [
+                        await local_image_backends.render_local_image_b64_async(
+                            prompt_text,
+                            aspect_ratio=aspect_ratio,
+                            image_size=None,
+                            source_image_b64=source_image_b64,
+                            progress_callback=self.status_callback,
+                            progress_context={
+                                "candidate_id": self._candidate_id(data),
+                                "stage": "local-image",
+                                "stage_label": stage_label,
+                                "detail_kind": "image_model",
+                            },
+                        )
+                    ]
+                elif "gpt-image" in self.model_name:
                     image_config = {
                         "size": "1536x1024",
                         "quality": "high",

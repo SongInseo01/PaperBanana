@@ -24,7 +24,7 @@ import base64, io, asyncio
 from PIL import Image
 import json
 
-from utils import generation_utils, image_utils
+from utils import generation_utils, image_utils, local_image_backends
 from .base_agent import BaseAgent
 
 
@@ -130,7 +130,23 @@ class VanillaAgent(BaseAgent):
         aspect_ratio = data["additional_info"]["rounded_ratio"]
 
         if cfg["use_image_generation"]:
-            if "gpt-image" in self.model_name:
+            if local_image_backends.is_local_image_model(self.model_name):
+                response_list = [
+                    await local_image_backends.render_local_image_b64_async(
+                        prompt_text[:30000],
+                        aspect_ratio=aspect_ratio,
+                        image_size=None,
+                        source_image_b64=None,
+                        progress_callback=self.status_callback,
+                        progress_context={
+                            "candidate_id": self._candidate_id(data),
+                            "stage": "vanilla_local_image",
+                            "stage_label": "Vanilla Generation",
+                            "detail_kind": "image_model",
+                        },
+                    )
+                ]
+            elif "gpt-image" in self.model_name:
                 image_config = {
                     "size": "1536x1024",
                     "quality": "high",

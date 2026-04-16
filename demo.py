@@ -52,7 +52,7 @@ try:
     from agents.vanilla_agent import VanillaAgent
     from agents.polish_agent import PolishAgent
     print("DEBUG: Imported all agents")
-    from utils import config
+    from utils import config, local_image_backends
     from utils.paperviz_processor import PaperVizProcessor
     print("DEBUG: Imported utils")
 
@@ -155,8 +155,8 @@ async def process_parallel_candidates(data_list, exp_mode="dev_planner_critic", 
     
     # Process all candidates in parallel (concurrency controlled by processor)
     results = []
-    concurrent_num = 10  # Process all 10 in parallel
-    
+    concurrent_num = 1 if local_image_backends.is_local_image_model(image_gen_model_name) else 10
+
     async for result_data in processor.process_queries_batch(
         data_list, max_concurrent=concurrent_num, do_eval=False
     ):
@@ -179,6 +179,23 @@ async def refine_image_with_nanoviz(image_bytes, edit_prompt, aspect_ratio="21:9
         Tuple of (edited_image_bytes, success_message)
     """
     image_model = get_config_val("defaults", "image_gen_model_name", "IMAGE_GEN_MODEL_NAME", "")
+
+    if local_image_backends.is_local_image_model(image_model):
+        try:
+            result_b64 = await local_image_backends.render_local_image_b64_async(
+                edit_prompt,
+                aspect_ratio=aspect_ratio,
+                image_size=image_size,
+                source_image_b64=image_b64,
+                progress_context={
+                    "stage": "refine_local_image",
+                    "stage_label": "Refine Image",
+                    "detail_kind": "image_model",
+                },
+            )
+            return base64.b64decode(result_b64), "✅ Image refined successfully! (via local FLUX Kontext)"
+        except Exception as e:
+            return None, f"❌ Local image refine error: {str(e)}"
 
     # Encode image as base64 data URL for OpenRouter
     image_b64 = base64.b64encode(image_bytes).decode("utf-8")
@@ -298,7 +315,8 @@ def get_evolution_stages(result, exp_mode):
             })
     
     # Stage 3+: Critic iterations
-    for round_idx in range(4):  # Check up to 4 rounds
+    max_rounds = int(result.get("max_critic_rounds", 5))
+    for round_idx in range(max_rounds):
         critic_img_key = f"target_{task_name}_critic_desc{round_idx}_base64_jpg"
         critic_desc_key = f"target_{task_name}_critic_desc{round_idx}"
         critic_sugg_key = f"target_{task_name}_critic_suggestions{round_idx}"
@@ -324,7 +342,8 @@ def display_candidate_result(result, candidate_id, exp_mode):
     final_desc_key = None
     
     # Try to find the last critic round
-    for round_idx in range(3, -1, -1):  # Check rounds 3, 2, 1, 0
+    max_rounds = int(result.get("max_critic_rounds", 5))
+    for round_idx in range(max_rounds - 1, -1, -1):
         image_key = f"target_{task_name}_critic_desc{round_idx}_base64_jpg"
         if image_key in result and result[image_key]:
             final_image_key = image_key
@@ -472,6 +491,8 @@ def main():
             
             default_model = get_config_val("defaults", "main_model_name", "MAIN_MODEL_NAME", "gemini-3.1-pro-preview")
             text_model_presets = [default_model] if default_model else ["gemini-3.1-pro-preview"]
+            if "local/Qwen/Qwen3.5-9B" not in text_model_presets:
+                text_model_presets.append("local/Qwen/Qwen3.5-9B")
             if "gemini-3-flash-preview" not in text_model_presets:
                 text_model_presets.append("gemini-3-flash-preview")
             if "gemini-3.1-pro-preview" not in text_model_presets:
@@ -489,13 +510,15 @@ def main():
                     "Custom Main Model",
                     value="",
                     key="tab1_main_model_name_custom",
-                    placeholder="e.g., openrouter/google/gemini-3.1-pro"
+                    placeholder="e.g., local/Qwen/Qwen3.5-9B or openrouter/google/gemini-3.1-pro"
                 )
             else:
                 main_model_name = text_model_selection
 
             default_image_model = get_config_val("defaults", "image_gen_model_name", "IMAGE_GEN_MODEL_NAME", "gemini-3.1-flash-image-preview")
             image_model_presets = [default_image_model] if default_image_model else ["gemini-3.1-flash-image-preview"]
+            if "local/best" not in image_model_presets:
+                image_model_presets.append("local/best")
             if "gemini-3-pro-image-preview" not in image_model_presets:
                 image_model_presets.append("gemini-3-pro-image-preview")
             if "gemini-3.1-flash-image-preview" not in image_model_presets:
@@ -513,7 +536,7 @@ def main():
                     "Custom Image Generation Model",
                     value="",
                     key="tab1_image_gen_model_name_custom",
-                    placeholder="e.g., openrouter/openai/gpt-image-1"
+                    placeholder="e.g., local/best or openrouter/openai/gpt-image-1"
                 )
             else:
                 image_gen_model_name = image_model_selection
@@ -738,7 +761,8 @@ The framework extends to statistical plots by adjusting the Visualizer and Criti
                         final_image_key = None
                         
                         # Try to find the last critic round
-                        for round_idx in range(3, -1, -1):
+                        max_rounds = int(result.get("max_critic_rounds", 5))
+                        for round_idx in range(max_rounds - 1, -1, -1):
                             image_key = f"target_{task_name}_critic_desc{round_idx}_base64_jpg"
                             if image_key in result and result[image_key]:
                                 final_image_key = image_key

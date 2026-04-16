@@ -74,7 +74,7 @@ uv python install 3.12
 uv pip install -r requirements.txt
 ```
 
-### 3. Configure models and API key
+### 3. Configure models
 
 Edit `configs/model_config.yaml`.
 
@@ -93,6 +93,66 @@ api_keys:
 ```
 
 If both Google and OpenRouter keys are configured, the code may prefer OpenRouter for some routing paths. If you want pure Gemini usage, leave `openrouter_api_key` empty.
+
+Local setup is also supported end-to-end for:
+
+- text-side agents with `Qwen3.5` on `vLLM`
+- draft image generation with `Stable Diffusion 3.5 Large`
+- edit / critic-refine / polish / refine-image with `FLUX.1-Kontext-dev`
+
+Copy the example config:
+
+```bash
+cp configs/model_config.local.example.yaml configs/model_config.yaml
+```
+
+This enables:
+
+- `main_model_name: local/Qwen/Qwen3.5-9B`
+- `image_gen_model_name: local/best`
+
+Important:
+
+- `local/best` maps to `SD 3.5 Large` for initial drafts
+- `local/best` maps to `FLUX Kontext` for image edits and refinements
+- the Hugging Face licenses for both models must be accepted in advance
+- if either model is gated, set `HF_TOKEN` or `local_image.huggingface_token`
+
+### 3a. Start a local Qwen3.5 server
+
+Install `vllm` in the same environment, then launch:
+
+```bash
+pip install -U vllm
+./scripts/serve_qwen35_vllm.sh
+```
+
+The default script serves:
+
+- model: `Qwen/Qwen3.5-9B`
+- endpoint: `http://127.0.0.1:8000/v1`
+
+If you want a different model:
+
+```bash
+MODEL_ID=Qwen/Qwen3.5-27B ./scripts/serve_qwen35_vllm.sh
+```
+
+### 3b. Install local image dependencies
+
+For the local image stack, install the extra packages:
+
+```bash
+pip install -U transformers accelerate safetensors sentencepiece
+pip install -U git+https://github.com/huggingface/diffusers.git
+```
+
+If the models are gated, authenticate first:
+
+```bash
+export HF_TOKEN=...
+huggingface-cli login
+```
 
 ### 4. Download the dataset
 
@@ -140,7 +200,7 @@ Open:
 
 ## Recommended First Run
 
-If your Gemini quota is limited, start small:
+If you are using the local stack for the first time, start small:
 
 - `Pipeline Mode`: `demo_planner_critic`
 - `Retrieval Setting`: `none` or `auto`
@@ -148,6 +208,14 @@ If your Gemini quota is limited, start small:
 - `Max Critic Rounds`: `1`
 
 This reduces API pressure while you verify that the app and monitor are working.
+
+Recommended first local run:
+
+- `main_model_name`: `local/Qwen/Qwen3.5-9B`
+- `image_gen_model_name`: `local/best`
+- `Retrieval Setting`: `none`
+- `Number of Candidates`: `1`
+- `Max Critic Rounds`: `1`
 
 ## How the Monitor Works
 

@@ -101,6 +101,17 @@ class PlannerAgent(BaseAgent):
 
         content_list.append({"type": "text", "text": user_prompt})
 
+        self._emit_status(
+            "detail_update",
+            data,
+            detail_kind="text_model",
+            stage="Planner",
+            model=self.model_name,
+            message=f"Planner is composing a figure plan from {len(examples)} references",
+            prompt_chars=sum(len(item.get("text", "")) for item in content_list if item.get("type") == "text"),
+            reference_count=len(examples),
+        )
+
         response_list = await generation_utils.call_model_with_retry_async(
             model_name=self.model_name,
             contents=content_list,
@@ -116,6 +127,16 @@ class PlannerAgent(BaseAgent):
         
         for idx, response in enumerate(response_list):
             data[f"target_{cfg['task_name']}_desc{idx}"] = response.strip()
+
+        self._emit_status(
+            "detail_update",
+            data,
+            detail_kind="text_model",
+            stage="Planner",
+            model=self.model_name,
+            message="Planner produced the target description",
+            reference_count=len(examples),
+        )
 
         return data
 
@@ -139,4 +160,3 @@ To help you understand the task better, and grasp the principles for generating 
 ** IMPORTANT: **
 Your description should be as detailed as possible. For content, explain the precise mapping of variables to visual channels (x, y, hue) and explicitly enumerate every raw data point's coordinate to be drawn to ensure accuracy. For presentation, specify the exact aesthetic parameters, including specific HEX color codes, font sizes for all labels, line widths, marker dimensions, legend placement, and grid styles. You should learn from the examples' content presentation and aesthetic design (e.g., color schemes).
 """
-

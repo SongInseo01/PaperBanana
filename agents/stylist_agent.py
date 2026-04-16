@@ -74,6 +74,16 @@ class StylistAgent(BaseAgent):
         
         content_list = [{"type": "text", "text": user_prompt}]
 
+        self._emit_status(
+            "detail_update",
+            data,
+            detail_kind="text_model",
+            stage="Stylist",
+            model=self.model_name,
+            message="Stylist is refining the description against the style guide",
+            prompt_chars=len(user_prompt),
+        )
+
         # Generate response
         response_list = await generation_utils.call_model_with_retry_async(
             model_name=self.model_name,
@@ -89,6 +99,16 @@ class StylistAgent(BaseAgent):
         )
         
         data[output_desc_key] = response_list[0]
+
+        self._emit_status(
+            "detail_update",
+            data,
+            detail_kind="text_model",
+            stage="Stylist",
+            model=self.model_name,
+            message="Stylist finished the polished description",
+            prompt_chars=len(user_prompt),
+        )
 
         return data
 

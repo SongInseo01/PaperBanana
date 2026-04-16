@@ -23,7 +23,7 @@ from typing import Dict, Any
 from google.genai import types
 from PIL import Image
 
-from utils import generation_utils, image_utils
+from utils import generation_utils, image_utils, local_image_backends
 from .base_agent import BaseAgent
 
 
@@ -50,12 +50,14 @@ class PolishAgent(BaseAgent):
         if self.exp_config.task_name == "plot":
             self.style_guide_filename = "neurips2025_plot_style_guide.md"
             self.suggestion_system_prompt = PLOT_SUGGESTION_SYSTEM_PROMPT
+            self.system_prompt = PLOT_POLISH_AGENT_SYSTEM_PROMPT
             self.task_config = {
                 "task_name": "plot",
             }
         else:
             self.style_guide_filename = "neurips2025_diagram_style_guide.md"
             self.suggestion_system_prompt = DIAGRAM_SUGGESTION_SYSTEM_PROMPT
+            self.system_prompt = DIAGRAM_POLISH_AGENT_SYSTEM_PROMPT
             self.task_config = {
                 "task_name": "diagram",
             }
@@ -132,12 +134,8 @@ class PolishAgent(BaseAgent):
         
         if not suggestions or "No changes needed" in suggestions:
             print(f"✨ No changes needed for this image.")
-            # If no changes needed, we might want to skip generation or just return original
-            # specific requirement from user: "其他情况下返回原图即可" -> implied by "No changes needed" logic
-            # However, user's previous prompt logic was "If it ALREADY meets standards: Generate exactly as it is"
-            # Here we can just skip the generation call to save cost if suggestions say so.
-            # But the user also said "re-call ", so let's check.
-            pass
+            data[f"polished_{task_name}_base64_jpg"] = gt_image_b64
+            return data
 
         if suggestions:
             data[f"suggestions_{task_name}"] = suggestions
@@ -164,7 +162,23 @@ class PolishAgent(BaseAgent):
         # Generate polished image
         aspect_ratio = data.get("additional_info", {}).get("rounded_ratio", "16:9")
         try:
-            if generation_utils.openrouter_client is not None:
+            if local_image_backends.is_local_image_model(self.image_gen_model_name):
+                response_list = [
+                    await local_image_backends.render_local_image_b64_async(
+                        user_prompt,
+                        aspect_ratio=aspect_ratio,
+                        image_size=None,
+                        source_image_b64=gt_image_b64,
+                        progress_callback=self.status_callback,
+                        progress_context={
+                            "candidate_id": self._candidate_id(data),
+                            "stage": "polish_local_image",
+                            "stage_label": "Polish",
+                            "detail_kind": "image_model",
+                        },
+                    )
+                ]
+            elif generation_utils.openrouter_client is not None:
                 image_config = {
                     "system_prompt": self.system_prompt,
                     "temperature": self.exp_config.temperature,

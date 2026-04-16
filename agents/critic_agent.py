@@ -113,6 +113,22 @@ class CriticAgent(BaseAgent):
             "text": f"Detailed Description: {detailed_description}\n{cfg['context_labels'][0]}: {content}\n{cfg['context_labels'][1]}: {visual_intent}\nYour Output:",
         })
 
+        self._emit_status(
+            "detail_update",
+            data,
+            detail_kind="text_model",
+            stage=f"Critic Round {round_idx}",
+            model=self.model_name,
+            message=(
+                "Critic is reviewing the rendered image and revising the description"
+                if image_base64 and len(image_base64) > 100
+                else "Critic is running in text-only fallback mode"
+            ),
+            critic_round=round_idx,
+            prompt_chars=sum(len(item.get("text", "")) for item in content_list if item.get("type") == "text"),
+            has_image=bool(image_base64 and len(image_base64) > 100),
+        )
+
         response_list = await generation_utils.call_model_with_retry_async(
             model_name=self.model_name,
             contents=content_list,
@@ -145,6 +161,17 @@ class CriticAgent(BaseAgent):
 
         if revised_description.strip() == "No changes needed.":
             data[f"target_{task_name}_critic_desc{round_idx}"] = detailed_description
+
+        self._emit_status(
+            "detail_update",
+            data,
+            detail_kind="text_model",
+            stage=f"Critic Round {round_idx}",
+            model=self.model_name,
+            message=critic_suggestions[:240] if critic_suggestions else "Critic completed",
+            critic_round=round_idx,
+            has_image=bool(image_base64 and len(image_base64) > 100),
+        )
 
         return data
 

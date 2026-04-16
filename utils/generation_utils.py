@@ -13,7 +13,7 @@
 # limitations under the License.
 
 """
-Utility functions for interacting with Gemini and Claude APIs, image processing, and PDF handling.
+Utility functions for interacting with remote model APIs and local OpenAI-compatible VLM servers.
 """
 
 import json
@@ -50,12 +50,36 @@ def get_config_val(section, key, env_var, default=""):
         val = model_config[section].get(key)
     return val or default
 
+
+def get_config_bool(section, key, env_var, default=False):
+    val = os.getenv(env_var)
+    if val is None and section in model_config:
+        val = model_config[section].get(key)
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    return str(val).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _normalize_openai_base_url(base_url: str) -> str:
+    if not base_url:
+        return ""
+    normalized = base_url.rstrip("/")
+    if not normalized.endswith("/v1"):
+        normalized = f"{normalized}/v1"
+    return normalized
+
 # Initialize clients lazily or with robust defaults
 gemini_client = None
 anthropic_client = None
 openai_client = None
 openrouter_client = None
+local_client = None
 openrouter_api_key = ""
+local_vlm_base_url = ""
+local_vlm_model_id = ""
+local_vlm_enable_thinking = False
 
 
 def reinitialize_clients():
@@ -68,6 +92,7 @@ def reinitialize_clients():
     """
     global gemini_client, anthropic_client, openai_client
     global openrouter_client, openrouter_api_key
+    global local_client, local_vlm_base_url, local_vlm_model_id, local_vlm_enable_thinking
 
     initialized = []
 
@@ -105,6 +130,24 @@ def reinitialize_clients():
         initialized.append("OpenRouter")
     else:
         openrouter_client = None
+
+    local_vlm_base_url = _normalize_openai_base_url(
+        get_config_val("local", "vlm_base_url", "LOCAL_VLM_BASE_URL", "")
+    )
+    local_vlm_model_id = get_config_val("local", "vlm_model_id", "LOCAL_VLM_MODEL_ID", "")
+    local_vlm_enable_thinking = get_config_bool(
+        "local", "enable_thinking", "LOCAL_VLM_ENABLE_THINKING", False
+    )
+    local_api_key = get_config_val("local", "vlm_api_key", "LOCAL_VLM_API_KEY", "EMPTY")
+    if local_vlm_base_url:
+        local_client = AsyncOpenAI(
+            base_url=local_vlm_base_url,
+            api_key=local_api_key or "EMPTY",
+        )
+        print(f"Initialized Local VLM Client at {local_vlm_base_url}")
+        initialized.append("LocalVLM")
+    else:
+        local_client = None
 
     return initialized
 
@@ -283,6 +326,63 @@ def _convert_to_openai_format(contents: List[Dict[str, Any]]) -> List[Dict[str, 
                     "image_url": {"url": data_url}
                 })
     return openai_contents
+
+
+def _resolve_local_model_id(model_name: str) -> str:
+    actual_model = model_name
+    if actual_model.startswith("local/"):
+        actual_model = actual_model[len("local/"):]
+    actual_model = actual_model.strip()
+    if actual_model:
+        return actual_model
+    if local_vlm_model_id:
+        return local_vlm_model_id
+    raise RuntimeError(
+        "Local VLM model name is empty. Set defaults.main_model_name to "
+        "'local/<model-id>' or configure local.vlm_model_id."
+    )
+
+
+def _get_local_extra_body() -> Dict[str, Any]:
+    if local_vlm_enable_thinking:
+        return {}
+    return {"chat_template_kwargs": {"enable_thinking": False}}
+
+
+def _get_local_vlm_max_model_len() -> int:
+    raw_value = get_config_val("local", "max_model_len", "LOCAL_VLM_MAX_MODEL_LEN", "16384")
+    try:
+        value = int(raw_value)
+    except (TypeError, ValueError):
+        value = 16384
+    return max(2048, value)
+
+
+def _get_local_vlm_max_output_tokens() -> int:
+    raw_value = get_config_val("local", "max_output_tokens", "LOCAL_VLM_MAX_OUTPUT_TOKENS", "4096")
+    try:
+        requested = int(raw_value)
+    except (TypeError, ValueError):
+        requested = 4096
+    safe_cap = max(512, _get_local_vlm_max_model_len() - 1024)
+    return max(512, min(requested, safe_cap))
+
+
+def _extract_message_text(message_content: Any) -> str:
+    if message_content is None:
+        return ""
+    if isinstance(message_content, str):
+        return message_content
+    if isinstance(message_content, list):
+        text_chunks = []
+        for item in message_content:
+            if isinstance(item, dict):
+                if item.get("type") == "text" and item.get("text"):
+                    text_chunks.append(item["text"])
+            elif hasattr(item, "text") and item.text:
+                text_chunks.append(item.text)
+        return "".join(text_chunks)
+    return str(message_content)
 
 
 async def call_claude_with_retry_async(
@@ -731,6 +831,104 @@ async def call_openrouter_image_generation_with_retry_async(
     return ["Error"]
 
 
+async def call_local_with_retry_async(
+    model_name, contents, config, max_attempts=5, retry_delay=30, error_context=""
+):
+    """
+    ASYNC: Call a local OpenAI-compatible VLM endpoint (for example vLLM + Qwen3.5).
+    """
+    if local_client is None:
+        raise RuntimeError(
+            "Local VLM client was not initialized. Configure local.vlm_base_url "
+            "in configs/model_config.yaml or set LOCAL_VLM_BASE_URL."
+        )
+
+    actual_model = _resolve_local_model_id(model_name)
+    system_prompt = config["system_prompt"]
+    temperature = config["temperature"]
+    candidate_num = config["candidate_num"]
+    max_tokens = min(config["max_completion_tokens"], _get_local_vlm_max_output_tokens())
+    extra_body = config.get("extra_body") or {}
+    response_text_list = []
+
+    current_contents = contents
+    is_input_valid = False
+    for attempt in range(max_attempts):
+        try:
+            openai_contents = _convert_to_openai_format(current_contents)
+            first_response = await local_client.chat.completions.create(
+                model=actual_model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": openai_contents},
+                ],
+                temperature=temperature,
+                max_tokens=max_tokens,
+                extra_body=extra_body or None,
+            )
+            content = _extract_message_text(first_response.choices[0].message.content)
+            if not content.strip():
+                print("Local VLM returned empty content, retrying...")
+                if attempt < max_attempts - 1:
+                    await asyncio.sleep(retry_delay)
+                continue
+            response_text_list.append(content)
+            is_input_valid = True
+            break
+
+        except Exception as e:
+            error_str = str(e).lower()
+            context_msg = f" for {error_context}" if error_context else ""
+            if "max_tokens" in error_str and ("max_model_len" in error_str or "max_total_tokens" in error_str):
+                previous_max_tokens = max_tokens
+                max_tokens = max(512, min(_get_local_vlm_max_output_tokens(), max_tokens // 2))
+                if max_tokens != previous_max_tokens:
+                    print(
+                        f"Local VLM attempt {attempt + 1} failed{context_msg}: {error_str}. "
+                        f"Reducing max_tokens from {previous_max_tokens} to {max_tokens} and retrying immediately..."
+                    )
+                    continue
+            current_delay = min(retry_delay * (2 ** attempt), 60)
+            print(
+                f"Local VLM attempt {attempt + 1} failed{context_msg}: {error_str}. "
+                f"Retrying in {current_delay}s..."
+            )
+            if attempt < max_attempts - 1:
+                await asyncio.sleep(current_delay)
+
+    if not is_input_valid:
+        context_msg = f" for {error_context}" if error_context else ""
+        print(f"Error: All {max_attempts} Local VLM attempts failed{context_msg}.")
+        return ["Error"] * candidate_num
+
+    remaining_candidates = candidate_num - 1
+    if remaining_candidates > 0:
+        valid_openai_contents = _convert_to_openai_format(current_contents)
+        tasks = [
+            local_client.chat.completions.create(
+                model=actual_model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": valid_openai_contents},
+                ],
+                temperature=temperature,
+                max_tokens=max_tokens,
+                extra_body=extra_body or None,
+            )
+            for _ in range(remaining_candidates)
+        ]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        for res in results:
+            if isinstance(res, Exception):
+                print(f"Error generating a subsequent Local VLM candidate: {res}")
+                response_text_list.append("Error")
+            else:
+                content = _extract_message_text(res.choices[0].message.content)
+                response_text_list.append(content or "Error")
+
+    return response_text_list
+
+
 def _to_openrouter_model_id(model_name: str) -> str:
     """Convert a bare model name to OpenRouter format (provider/model).
 
@@ -752,13 +950,17 @@ async def call_model_with_retry_async(
     Unified router that dispatches to the correct provider based on model_name.
 
     Routing rules:
-      1. Explicit prefix overrides: "openrouter/" -> OpenRouter, "claude-" -> Anthropic,
+      1. Explicit prefix overrides: "local/" -> local OpenAI-compatible VLM,
+         "openrouter/" -> OpenRouter, "claude-" -> Anthropic,
          "gpt-"/"o1-"/"o3-"/"o4-" -> OpenAI
-      2. No prefix: auto-detect based on which API key is configured.
-         Priority: OpenRouter > Gemini > Anthropic > OpenAI
+      2. No prefix: auto-detect based on available clients.
+         Priority: OpenRouter > Gemini > Anthropic > OpenAI > LocalVLM
     """
     # Explicit provider prefix overrides auto-detection
-    if model_name.startswith("openrouter/"):
+    if model_name.startswith("local/"):
+        provider = "local"
+        actual_model = _resolve_local_model_id(model_name)
+    elif model_name.startswith("openrouter/"):
         provider = "openrouter"
         actual_model = model_name[len("openrouter/"):]
     elif model_name.startswith("claude-"):
@@ -779,10 +981,13 @@ async def call_model_with_retry_async(
             provider = "anthropic"
         elif openai_client is not None:
             provider = "openai"
+        elif local_client is not None:
+            provider = "local"
+            actual_model = _resolve_local_model_id(model_name)
         else:
             raise RuntimeError(
-                "No API client available. Please configure at least one API key "
-                "in configs/model_config.yaml or via environment variables."
+                "No model client available. Configure an API key or set "
+                "local.vlm_base_url in configs/model_config.yaml."
             )
 
     if provider == "gemini":
@@ -802,8 +1007,11 @@ async def call_model_with_retry_async(
         "candidate_num": config.candidate_count if hasattr(config, "candidate_count") else 1,
         "max_completion_tokens": config.max_output_tokens if hasattr(config, "max_output_tokens") else 50000,
     }
+    if provider == "local":
+        cfg_dict["extra_body"] = _get_local_extra_body()
 
     call_fn = {
+        "local": call_local_with_retry_async,
         "openrouter": call_openrouter_with_retry_async,
         "anthropic": call_claude_with_retry_async,
         "openai": call_openai_with_retry_async,
