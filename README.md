@@ -1,60 +1,81 @@
-# PaperBanana Fork
+# PaperBanana Local Fork
 
-This fork keeps the original PaperBanana generation pipeline, but narrows the focus to one practical addition:
+This branch focuses on running PaperBanana with local models instead of hosted image APIs.
 
-- a live monitoring web on port `7861`
-- automatically launched when `python app.py` starts
-- shows where the current run is in the pipeline and what each candidate is doing
+It keeps the original multi-agent pipeline, and adds two practical changes:
 
-Original upstream project:
+- a local model stack for both text-side agents and image generation
+- a live monitoring page on port `7861`
 
-- PaperBanana repo: https://github.com/dwzhu-pku/PaperBanana
+Upstream project:
+
+- Repo: https://github.com/dwzhu-pku/PaperBanana
 - Paper: https://arxiv.org/abs/2601.23265
 
-## What This Fork Adds
+## What This Branch Adds
 
-The original Gradio app on port `7860` is still the main UI.
+### 1. Local text-side agents
 
-This fork adds a second lightweight monitoring page on port `7861` that tracks:
+Retriever / Planner / Stylist / Critic can run through a local OpenAI-compatible VLM server.
 
-- current input caption and method preview
-- selected pipeline mode, retrieval setting, and model names
-- retrieval status and reference count
-- per-candidate status
-- current stage for each candidate
-- critic round progress
-- recent pipeline events
+Current local setup:
 
-The monitor is read-only and runs in the same process as `app.py`.
+- `Qwen/Qwen3.5-9B`
+- served through `vLLM`
+- endpoint: `http://127.0.0.1:8000/v1`
 
-## Monitor Pages
+### 2. Local image generation stack
 
-When you run:
+`image_gen_model_name: local/best` routes image work through two local diffusion models:
 
-```bash
-python app.py
-```
+- draft generation: `stabilityai/stable-diffusion-3.5-large`
+- critic refinement / image edit: `black-forest-labs/FLUX.1-Kontext-dev`
 
-you get:
+If those gated models are unavailable, the code can fall back to:
+
+- `stabilityai/stable-diffusion-xl-base-1.0`
+- `diffusers/sdxl-instructpix2pix-768`
+
+### 3. Live monitoring web
+
+When `python app.py` starts, a second read-only page is launched automatically:
 
 - main app: `http://127.0.0.1:7860`
 - monitor: `http://127.0.0.1:7861`
 
-The monitor is started automatically from `app.py`.
+The monitor shows:
 
-## Monitored Pipeline Stages
+- current input caption and method preview
+- selected models and pipeline settings
+- retrieval status
+- per-candidate stage and progress
+- diffusion step progress during local image generation
+- recent pipeline events
+- rough GPU memory stats reported from the local image backend
 
-This fork emits live events for:
+## Local Stack Summary
 
-- retrieval start and completion
-- candidate start
-- planner start and completion
-- stylist start and completion
-- initial visualization start and completion
-- critic round feedback start and completion
-- critic round re-visualization start and completion
-- candidate completion or failure
-- overall batch progress
+This branch is documented for the local workflow first.
+
+Recommended local configuration:
+
+- `main_model_name: local/Qwen/Qwen3.5-9B`
+- `image_gen_model_name: local/best`
+
+`local/best` means:
+
+- initial draft: `SD 3.5 Large`
+- critic round edit: `FLUX.1-Kontext-dev`
+
+## Requirements
+
+Practical assumptions for the current setup:
+
+- Linux
+- CUDA GPU
+- enough VRAM to run `Qwen3.5-9B` and diffusion models in the same machine
+
+This branch was tuned around a single `A100 80GB`.
 
 ## Quick Start
 
@@ -74,31 +95,29 @@ uv python install 3.12
 uv pip install -r requirements.txt
 ```
 
-### 3. Configure models
+### 3. Install local model dependencies
 
-Edit `configs/model_config.yaml`.
-
-Recommended Google-only setup:
-
-```yaml
-defaults:
-  main_model_name: "gemini-3.1-pro-preview"
-  image_gen_model_name: "gemini-3.1-flash-image-preview"
-
-api_keys:
-  google_api_key: "YOUR_GOOGLE_API_KEY"
-  openai_api_key: ""
-  anthropic_api_key: ""
-  openrouter_api_key: ""
+```bash
+pip install -U vllm
+pip install -U transformers accelerate safetensors sentencepiece
+pip install -U git+https://github.com/huggingface/diffusers.git
 ```
 
-If both Google and OpenRouter keys are configured, the code may prefer OpenRouter for some routing paths. If you want pure Gemini usage, leave `openrouter_api_key` empty.
+### 4. Accept gated model licenses
 
-Local setup is also supported end-to-end for:
+Before first run, accept the Hugging Face licenses for:
 
-- text-side agents with `Qwen3.5` on `vLLM`
-- draft image generation with `Stable Diffusion 3.5 Large`
-- edit / critic-refine / polish / refine-image with `FLUX.1-Kontext-dev`
+- `stabilityai/stable-diffusion-3.5-large`
+- `black-forest-labs/FLUX.1-Kontext-dev`
+
+Then authenticate:
+
+```bash
+export HF_TOKEN=...
+huggingface-cli login
+```
+
+### 5. Configure local mode
 
 Copy the example config:
 
@@ -106,59 +125,38 @@ Copy the example config:
 cp configs/model_config.local.example.yaml configs/model_config.yaml
 ```
 
-This enables:
+Important defaults in the local example:
 
 - `main_model_name: local/Qwen/Qwen3.5-9B`
 - `image_gen_model_name: local/best`
+- `local.max_model_len: 8192`
+- `local.max_output_tokens: 3072`
 
-Important:
-
-- `local/best` maps to `SD 3.5 Large` for initial drafts
-- `local/best` maps to `FLUX Kontext` for image edits and refinements
-- the Hugging Face licenses for both models must be accepted in advance
-- if either model is gated, set `HF_TOKEN` or `local_image.huggingface_token`
-
-### 3a. Start a local Qwen3.5 server
-
-Install `vllm` in the same environment, then launch:
+### 6. Start the local Qwen server
 
 ```bash
-pip install -U vllm
 ./scripts/serve_qwen35_vllm.sh
 ```
 
-The default script serves:
+Default script behavior:
 
 - model: `Qwen/Qwen3.5-9B`
-- endpoint: `http://127.0.0.1:8000/v1`
+- host: `127.0.0.1`
+- port: `8000`
+- prefix caching: enabled
+- GPU memory utilization: `0.45`
 
-If you want a different model:
+If you want to override the model:
 
 ```bash
 MODEL_ID=Qwen/Qwen3.5-27B ./scripts/serve_qwen35_vllm.sh
 ```
 
-### 3b. Install local image dependencies
+### 7. Download the benchmark dataset
 
-For the local image stack, install the extra packages:
+PaperBanana can run without retrieval examples, but then retrieval falls back to `none`.
 
-```bash
-pip install -U transformers accelerate safetensors sentencepiece
-pip install -U git+https://github.com/huggingface/diffusers.git
-```
-
-If the models are gated, authenticate first:
-
-```bash
-export HF_TOKEN=...
-huggingface-cli login
-```
-
-### 4. Download the dataset
-
-PaperBanana works without the dataset, but retrieval will fall back to `none`.
-
-To enable reference-driven retrieval, download `PaperBananaBench`:
+To enable reference-driven retrieval:
 
 ```bash
 mkdir -p data
@@ -177,17 +175,13 @@ print("Extracted to", out_dir.resolve())
 PY
 ```
 
-After extraction, this path should exist:
+Expected path after extraction:
 
 ```bash
 data/PaperBananaBench/diagram/ref.json
 ```
 
-Optional original PDFs:
-
-- https://huggingface.co/datasets/dwzhu/PaperBananaDiagramPDFs
-
-### 5. Launch
+### 8. Launch the app
 
 ```bash
 python app.py
@@ -198,56 +192,76 @@ Open:
 - `http://127.0.0.1:7860` for generation
 - `http://127.0.0.1:7861` for monitoring
 
-## Recommended First Run
+## Recommended First Test
 
-If you are using the local stack for the first time, start small:
+Use a small run first:
 
 - `Pipeline Mode`: `demo_planner_critic`
-- `Retrieval Setting`: `none` or `auto`
-- `Number of Candidates`: `1`
-- `Max Critic Rounds`: `1`
-
-This reduces API pressure while you verify that the app and monitor are working.
-
-Recommended first local run:
-
-- `main_model_name`: `local/Qwen/Qwen3.5-9B`
-- `image_gen_model_name`: `local/best`
 - `Retrieval Setting`: `none`
 - `Number of Candidates`: `1`
 - `Max Critic Rounds`: `1`
+- `main_model_name`: `local/Qwen/Qwen3.5-9B`
+- `image_gen_model_name`: `local/best`
 
-## How the Monitor Works
+This is the cheapest way to verify:
+
+- vLLM is reachable
+- local draft generation works
+- critic round edit works
+- monitor updates in real time
+
+## Current Behavior
+
+What is working:
+
+- end-to-end local run with `Qwen3.5-9B`
+- draft generation with `SD 3.5 Large`
+- critic refine with `FLUX.1-Kontext-dev`
+- live monitor with stage-level and diffusion-step updates
+
+What is still weak:
+
+- image quality is not yet consistently publication-grade
+- planner output can still be too verbose for diffusion text encoders
+- long prompts may be truncated by the image models
+
+So the local stack is operational, but prompt compaction and quality tuning are still needed.
+
+## Monitoring Details
 
 The monitor is implemented in:
 
 - `monitoring_web.py`
 
-The main generation app registers a run and forwards live status events from:
+It is fed from:
 
 - `app.py`
 - `utils/paperviz_processor.py`
+- agent-level status callbacks
+- local image backend progress events
 
-No extra external web dependency was added for monitoring. It uses the Python standard library HTTP server and in-memory state.
+The monitor state is in memory only.
 
-## Current Limitations
-
-- monitoring state is in memory only
-- data resets when the `app.py` process restarts
-- the monitor is intended for live visibility, not long-term history
-- if port `7861` is already in use, the main app can still run, but the monitor will not bind
-
-## Files Changed In This Fork
+## Important Files In This Branch
 
 - `app.py`
-- `utils/paperviz_processor.py`
 - `monitoring_web.py`
+- `utils/generation_utils.py`
+- `utils/local_image_backends.py`
+- `scripts/serve_qwen35_vllm.sh`
+- `configs/model_config.local.example.yaml`
 
-## Repo Notes
+## Notes
 
-This fork does not try to rewrite the whole upstream project. It keeps the original generation flow and adds process visibility around it.
+- If port `7861` is occupied, the main app can still run without the monitor.
+- If local image models are gated and not approved, the code falls back to public alternatives.
+- The local working config file `configs/model_config.yaml` is usually ignored; use the example file as the shareable template.
 
-If you need the full original documentation, benchmark details, or broader project context, see the upstream repository:
+## Upstream Documentation
+
+This README is intentionally focused on the local branch workflow.
+
+If you need the original benchmark details, full API-oriented usage, or broader project context, see upstream:
 
 - https://github.com/dwzhu-pku/PaperBanana
 
