@@ -18,6 +18,7 @@ Vanilla Agent - Directly rendering images based on the method section.
 
 import json
 import random
+import re
 from typing import Dict, Any
 from google.genai import types
 import base64, io, asyncio
@@ -29,6 +30,15 @@ from .base_agent import BaseAgent
 
 class RetrieverAgent(BaseAgent):
     """Retriever Agent to retrieve relevant reference examples"""
+
+    _RETRIEVAL_STOPWORDS = {
+        "the", "and", "for", "with", "from", "that", "this", "into", "onto", "over", "under",
+        "than", "then", "their", "there", "about", "after", "before", "between", "through",
+        "using", "used", "show", "shows", "shown", "based", "given", "while", "where",
+        "which", "when", "each", "also", "such", "our", "your", "into", "across", "within",
+        "method", "methods", "figure", "diagram", "caption", "section", "overview", "system",
+        "stage", "stages", "module", "modules",
+    }
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -109,6 +119,26 @@ class RetrieverAgent(BaseAgent):
             data["retrieved_examples"] = []  # Planner will load from ref.json
         else:
             raise ValueError(f"Unknown retrieval_setting: {retrieval_setting}")
+
+        selected_ids = data.get("top10_references", [])
+        preview = ", ".join(selected_ids[:5])
+        if selected_ids:
+            message = f"Retriever selected {len(selected_ids)} references: {preview}"
+            if len(selected_ids) > 5:
+                message += ", ..."
+        elif retrieval_setting == "none":
+            message = "Retriever skipped reference selection"
+        else:
+            message = "Retriever found no usable references"
+        self._emit_status(
+            "detail_update",
+            data,
+            detail_kind="retrieval",
+            stage="Retriever",
+            model=self.model_name,
+            message=message,
+            reference_count=len(selected_ids),
+        )
         
         return data
     
@@ -137,10 +167,52 @@ class RetrieverAgent(BaseAgent):
         # Randomly select up to 10 examples
         sample_size = min(10, len(id_list))
         return random.sample(id_list, sample_size) if sample_size > 0 else []
+
+    def _normalize_retrieval_text(self, value: Any, max_chars: int) -> str:
+        if isinstance(value, (dict, list)):
+            value = json.dumps(value, ensure_ascii=False)
+        text = re.sub(r"\s+", " ", str(value or "")).strip()
+        if len(text) <= max_chars:
+            return text
+        shortened = text[: max_chars - 3].rsplit(" ", 1)[0].rstrip(",;:- ")
+        return f"{shortened}..."
+
+    def _tokenize_retrieval_text(self, text: str) -> set[str]:
+        tokens = set(re.findall(r"[a-zA-Z][a-zA-Z0-9_-]{2,}", text.lower()))
+        return {token for token in tokens if token not in self._RETRIEVAL_STOPWORDS}
+
+    def _prefilter_candidate_pool(
+        self,
+        candidate_pool: list[dict],
+        *,
+        target_content: str,
+        target_intent: str,
+        top_k: int,
+    ) -> list[dict]:
+        target_intent_tokens = self._tokenize_retrieval_text(target_intent)
+        target_content_tokens = self._tokenize_retrieval_text(target_content)
+        target_all_tokens = target_intent_tokens | target_content_tokens
+
+        scored_candidates = []
+        for index, item in enumerate(candidate_pool):
+            cand_intent = self._normalize_retrieval_text(item.get("visual_intent", ""), 240)
+            cand_content = self._normalize_retrieval_text(item.get("content", ""), 900)
+            cand_intent_tokens = self._tokenize_retrieval_text(cand_intent)
+            cand_all_tokens = self._tokenize_retrieval_text(f"{cand_intent} {cand_content}")
+
+            score = (
+                4 * len(target_intent_tokens & cand_intent_tokens)
+                + 2 * len(target_intent_tokens & cand_all_tokens)
+                + len(target_all_tokens & cand_all_tokens)
+            )
+            scored_candidates.append((score, -index, item))
+
+        scored_candidates.sort(reverse=True)
+        return [item for _, _, item in scored_candidates[: max(1, min(top_k, len(scored_candidates)))]]
     
     async def _retrieve_and_parse(self, data: Dict[str, Any], cfg: dict) -> list:
         """Call retrieval model and parse results"""
-        content = str(data["content"])
+        content = self._normalize_retrieval_text(data["content"], 900)
         visual_intent = data["visual_intent"]
         
         user_prompt = f"**Target Input**\n- {cfg['target_labels'][0]}: {visual_intent}\n- {cfg['target_labels'][1]}: {content}\n\n**Candidate Pool**\n"
@@ -149,12 +221,35 @@ class RetrieverAgent(BaseAgent):
             candidate_pool = json.load(f)
             if cfg["ref_limit"]:
                 candidate_pool = candidate_pool[:cfg["ref_limit"]]
+
+        original_pool_size = len(candidate_pool)
+        if self.model_name.startswith("local/") and len(candidate_pool) > 16:
+            candidate_pool = self._prefilter_candidate_pool(
+                candidate_pool,
+                target_content=content,
+                target_intent=visual_intent,
+                top_k=16,
+            )
+            self._emit_status(
+                "detail_update",
+                data,
+                detail_kind="retrieval",
+                stage="Retriever",
+                model=self.model_name,
+                message=(
+                    f"Prefiltered {len(candidate_pool)} local retrieval candidates "
+                    f"from {original_pool_size} references before reranking"
+                ),
+                reference_count=len(candidate_pool),
+            )
         
         for idx, item in enumerate(candidate_pool):
+            item_content = self._normalize_retrieval_text(item.get("content", ""), 520)
+            item_intent = self._normalize_retrieval_text(item.get("visual_intent", ""), 180)
             user_prompt += f"Candidate {cfg['candidate_type']} {idx+1}:\n"
             user_prompt += f"- {cfg['candidate_labels'][0]}: {item['id']}\n"
-            user_prompt += f"- {cfg['candidate_labels'][1]}: {item['visual_intent']}\n"
-            user_prompt += f"- {cfg['candidate_labels'][2]}: {str(item['content'])}\n\n"
+            user_prompt += f"- {cfg['candidate_labels'][1]}: {item_intent}\n"
+            user_prompt += f"- {cfg['candidate_labels'][2]}: {item_content}\n\n"
         
         user_prompt += f"Now, based on the Target Input and the Candidate Pool, {cfg['instruction_suffix']}"
         content_list = [{"type": "text", "text": user_prompt}]
@@ -176,7 +271,7 @@ class RetrieverAgent(BaseAgent):
                 system_instruction=self.system_prompt,
                 temperature=self.exp_config.temperature,
                 candidate_count=1,
-                max_output_tokens=50000,
+                max_output_tokens=600,
             ),
             max_attempts=5,
             retry_delay=30,

@@ -327,6 +327,27 @@ def get_final_image(result, exp_mode):
     return img, desc
 
 
+def export_final_candidate_images(results, exp_mode, output_dir: Path):
+    """Save final candidate images to disk and return saved file info."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    saved = []
+    for idx, res in enumerate(results):
+        img, desc = get_final_image(res, exp_mode)
+        if not img:
+            continue
+        image_path = output_dir / f"candidate_{idx:02d}.png"
+        img.save(image_path, format="PNG")
+        saved.append(
+            {
+                "candidate_index": idx,
+                "path": image_path,
+                "caption": f"Candidate {idx}",
+                "description": desc or "",
+            }
+        )
+    return saved
+
+
 # ---------------------------------------------------------------------------
 # Example content
 # ---------------------------------------------------------------------------
@@ -768,6 +789,8 @@ def build_app():
                     # Save JSON
                     results_dir = Path(__file__).parent / "results" / "demo"
                     results_dir.mkdir(parents=True, exist_ok=True)
+                    run_output_dir = results_dir / f"demo_{timestamp_str}"
+                    run_output_dir.mkdir(parents=True, exist_ok=True)
                     json_filename = results_dir / f"demo_{timestamp_str}.json"
                     try:
                         with open(json_filename, "w", encoding="utf-8", errors="surrogateescape") as f:
@@ -777,12 +800,16 @@ def build_app():
                     except Exception:
                         json_filename = None
 
+                    saved_images = export_final_candidate_images(
+                        results,
+                        pipe_mode,
+                        run_output_dir,
+                    )
+
                     # Build gallery images
                     gallery_images = []
-                    for idx, res in enumerate(results):
-                        img, _ = get_final_image(res, pipe_mode)
-                        if img:
-                            gallery_images.append((img, f"Candidate {idx}"))
+                    for saved in saved_images:
+                        gallery_images.append((str(saved["path"]), saved["caption"]))
 
                     # Build evolution HTML
                     evo_parts = []
@@ -801,12 +828,8 @@ def build_app():
                             zip_filename = results_dir / f"papervizagent_candidates_{timestamp_str}.zip"
                             buf = BytesIO()
                             with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-                                for idx, res in enumerate(results):
-                                    img, _ = get_final_image(res, pipe_mode)
-                                    if img:
-                                        ib = BytesIO()
-                                        img.save(ib, format="PNG")
-                                        zf.writestr(f"candidate_{idx}.png", ib.getvalue())
+                                for saved in saved_images:
+                                    zf.write(saved["path"], arcname=saved["path"].name)
                             buf.seek(0)
                             with open(zip_filename, "wb") as wf:
                                 wf.write(buf.getvalue())
@@ -817,6 +840,8 @@ def build_app():
                     status = f"Generated {len(results)} candidates at {datetime.now().strftime('%H:%M:%S')}."
                     if json_filename and Path(str(json_filename)).exists():
                         status += f" JSON saved to {Path(str(json_filename)).name}."
+                    if saved_images:
+                        status += f" Images saved to {run_output_dir}."
 
                     monitoring_web.mark_run_completed(
                         run_id,

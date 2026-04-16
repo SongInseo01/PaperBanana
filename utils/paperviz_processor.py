@@ -409,9 +409,18 @@ class PaperVizProcessor:
             print(f"[Retriever] Done. Retrieved {len(first_data.get('top10_references', []))} references.")
             self._emit_status(
                 "retrieval_completed",
-                message=f"Retriever finished with {len(first_data.get('top10_references', []))} references",
+                message=(
+                    f"Retriever finished with {len(first_data.get('top10_references', []))} references"
+                    + (
+                        f": {', '.join(first_data.get('top10_references', [])[:5])}"
+                        + (", ..." if len(first_data.get("top10_references", [])) > 5 else "")
+                        if first_data.get("top10_references")
+                        else ""
+                    )
+                ),
                 retrieved_count=len(first_data.get("top10_references", [])),
                 retrieval_setting=retrieval_setting,
+                retrieved_ids=first_data.get("top10_references", []),
             )
 
         semaphore = asyncio.Semaphore(max_concurrent)

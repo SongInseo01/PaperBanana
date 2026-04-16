@@ -48,6 +48,8 @@ The monitor shows:
 - current input caption and method preview
 - selected models and pipeline settings
 - retrieval status
+- selected reference ids
+- compact render-prompt previews
 - per-candidate stage and progress
 - diffusion step progress during local image generation
 - recent pipeline events
@@ -181,6 +183,9 @@ Expected path after extraction:
 data/PaperBananaBench/diagram/ref.json
 ```
 
+In the current local path, retrieval is not a naive full-pool LLM scan anymore.
+It first prefilters the reference pool lexically, then reranks a much smaller candidate set with the local VLM.
+
 ### 8. Launch the app
 
 ```bash
@@ -191,6 +196,12 @@ Open:
 
 - `http://127.0.0.1:7860` for generation
 - `http://127.0.0.1:7861` for monitoring
+
+Generated images are also saved under:
+
+```bash
+results/demo/demo_<timestamp>/candidate_00.png
+```
 
 ## Recommended First Test
 
@@ -217,13 +228,15 @@ What is working:
 - end-to-end local run with `Qwen3.5-9B`
 - draft generation with `SD 3.5 Large`
 - critic refine with `FLUX.1-Kontext-dev`
+- local retrieval with lightweight prefilter + rerank
+- planner-side compact render-prompt generation for local diffusion models
 - live monitor with stage-level and diffusion-step updates
 
 What is still weak:
 
 - image quality is not yet consistently publication-grade
-- planner output can still be too verbose for diffusion text encoders
-- long prompts may be truncated by the image models
+- diffusion models still truncate some long prompts
+- text rendering inside generated diagrams is still not reliable enough for final paper figures
 
 So the local stack is operational, but prompt compaction and quality tuning are still needed.
 

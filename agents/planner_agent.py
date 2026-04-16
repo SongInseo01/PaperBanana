@@ -22,7 +22,7 @@ from google.genai import types
 import base64, io, asyncio
 from PIL import Image
 
-from utils import generation_utils
+from utils import generation_utils, render_prompt_utils
 from .base_agent import BaseAgent
 
 
@@ -49,6 +49,15 @@ class PlannerAgent(BaseAgent):
                 "visual_intent_label": "Diagram Caption",
             }
 
+    def _excerpt_text(self, value: Any, max_chars: int) -> str:
+        if isinstance(value, (dict, list)):
+            value = json.dumps(value, ensure_ascii=False)
+        text = render_prompt_utils.clean_text(value)
+        if len(text) <= max_chars:
+            return text
+        shortened = text[: max_chars - 3].rsplit(" ", 1)[0].rstrip(",;:- ")
+        return f"{shortened}..."
+
     async def process(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """
         Unified processing method that works for both diagram and plot tasks.
@@ -58,7 +67,7 @@ class PlannerAgent(BaseAgent):
         cfg = self.task_config
         
         raw_content = data["content"]
-        content = json.dumps(raw_content) if isinstance(raw_content, (dict, list)) else raw_content
+        content = json.dumps(raw_content, ensure_ascii=False) if isinstance(raw_content, (dict, list)) else raw_content
         description = data["visual_intent"]
 
         content_list = []
@@ -72,28 +81,60 @@ class PlannerAgent(BaseAgent):
                     candidate_pool = json.load(f)
                 id_to_item = {item["id"]: item for item in candidate_pool}
                 examples = [id_to_item[ref_id] for ref_id in retrieved_ids if ref_id in id_to_item]
+
+        using_local_model = self.model_name.startswith("local/")
+        if using_local_model and len(examples) > 2:
+            examples = examples[:2]
+            self._emit_status(
+                "detail_update",
+                data,
+                detail_kind="planner_context",
+                stage="Planner",
+                model=self.model_name,
+                message="Planner limited local few-shot context to 2 references",
+                reference_count=len(examples),
+            )
+            self._emit_status(
+                "detail_update",
+                data,
+                detail_kind="planner_context",
+                stage="Planner",
+                model=self.model_name,
+                message="Planner is using text-only local few-shot examples to avoid multimodal cache failures",
+                reference_count=len(examples),
+            )
         
         user_prompt = ""
         for idx, item in enumerate(examples):
             user_prompt += f"Example {idx+1}:\n"
             
-            item_content = item["content"]
-            if isinstance(item_content, (dict, list)):
-                item_content = json.dumps(item_content)
+            item_content = self._excerpt_text(item["content"], 520 if using_local_model else 1800)
+            item_visual_intent = self._excerpt_text(item["visual_intent"], 180 if using_local_model else 600)
             
             user_prompt += f"{cfg['content_label']}: {item_content}\n"
-            user_prompt += f"{cfg['visual_intent_label']}: {item['visual_intent']}\nReference {cfg['task_name'].capitalize()}: "
+            user_prompt += f"{cfg['visual_intent_label']}: {item_visual_intent}\nReference {cfg['task_name'].capitalize()}: "
             content_list.append({"type": "text", "text": user_prompt})
-            
-            # Resolve relative path using work_dir
-            image_path = self.exp_config.work_dir / f"data/PaperBananaBench/{cfg['task_name']}" / item["path_to_gt_image"]
-            with open(image_path, "rb") as f:
-                ref_image_base64 = base64.b64encode(f.read()).decode("utf-8")
-            content_list.append({"type": "image", "image_base64": ref_image_base64})
+
+            if not using_local_model:
+                # Resolve relative path using work_dir
+                image_path = self.exp_config.work_dir / f"data/PaperBananaBench/{cfg['task_name']}" / item["path_to_gt_image"]
+                with open(image_path, "rb") as f:
+                    ref_image_base64 = base64.b64encode(f.read()).decode("utf-8")
+                content_list.append({"type": "image", "image_base64": ref_image_base64})
             user_prompt = ""
 
         user_prompt += f"Now, based on the following {cfg['content_label'].lower()} and {cfg['visual_intent_label'].lower()}, provide a detailed description for the figure to be generated.\n"
-        user_prompt += f"{cfg['content_label']}: {content}\n{cfg['visual_intent_label']}: {description}\n"
+        user_prompt += (
+            f"{cfg['content_label']}: "
+            f"{self._excerpt_text(content, 950 if using_local_model else 4000)}\n"
+            f"{cfg['visual_intent_label']}: {self._excerpt_text(description, 220 if using_local_model else 800)}\n"
+        )
+        if using_local_model:
+            user_prompt += (
+                "Keep the description concise enough for downstream local rendering. "
+                "Focus on layout, component semantics, arrows, and only the labels that must appear. "
+                "Avoid long legends, repeated style adjectives, and paragraph-length prose.\n"
+            )
         user_prompt += "Detailed description of the target figure to be generated"
         if cfg["task_name"] == "diagram":
             user_prompt += " (do not include figure titles)"
@@ -119,7 +160,7 @@ class PlannerAgent(BaseAgent):
                 system_instruction=self.system_prompt,
                 temperature=self.exp_config.temperature,
                 candidate_count=1,
-                max_output_tokens=50000,
+                max_output_tokens=1200 if using_local_model else 50000,
             ),
             max_attempts=5,
             retry_delay=5,

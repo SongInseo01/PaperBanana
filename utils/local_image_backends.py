@@ -444,18 +444,16 @@ def _encode_png_base64(image: Image.Image) -> str:
 
 def _format_draft_prompt(prompt: str) -> str:
     return (
-        "Publication-quality scientific method diagram, clean vector-like layout, "
-        "precise boxes and arrows, white background, legible typography, "
-        "conference-ready aesthetic. "
+        "Scientific method diagram, clean vector layout, white background, "
+        "clear boxes, arrows, and labels. "
         f"{prompt.strip()}"
     )
 
 
 def _format_edit_prompt(prompt: str) -> str:
     return (
-        "Edit this academic scientific diagram to satisfy the following specification. "
-        "Preserve semantic content and overall logic where compatible, improve layout, "
-        "clarity, typography, spacing, and visual hierarchy. "
+        "Edit this scientific diagram while preserving the method logic. "
+        "Improve layout, spacing, clarity, and label readability. "
         f"{prompt.strip()}"
     )
 
@@ -548,6 +546,7 @@ def _generate_draft_image_sync(
     prompt: str,
     aspect_ratio: str,
     image_size: Optional[str],
+    negative_prompt: Optional[str] = None,
     progress_callback=None,
     progress_context: Optional[Dict[str, Any]] = None,
 ) -> str:
@@ -573,6 +572,7 @@ def _generate_draft_image_sync(
         )
         run_kwargs = {
             "prompt": _format_draft_prompt(prompt),
+            "negative_prompt": negative_prompt,
             "num_inference_steps": settings["draft_num_inference_steps"],
             "guidance_scale": settings["draft_guidance_scale"],
             "max_sequence_length": settings["max_sequence_length"],
@@ -609,6 +609,7 @@ def _edit_image_sync(
     source_image_b64: str,
     aspect_ratio: str,
     image_size: Optional[str],
+    negative_prompt: Optional[str] = None,
     progress_callback=None,
     progress_context: Optional[Dict[str, Any]] = None,
 ) -> str:
@@ -643,6 +644,7 @@ def _edit_image_sync(
         run_kwargs = {
             "image": source_image,
             "prompt": _format_edit_prompt(prompt),
+            "negative_prompt": negative_prompt,
             "num_inference_steps": settings["edit_num_inference_steps"],
             "guidance_scale": settings["edit_guidance_scale"],
             "image_guidance_scale": settings["edit_image_guidance_scale"],
@@ -682,6 +684,7 @@ async def render_local_image_b64_async(
     aspect_ratio: str = "16:9",
     image_size: Optional[str] = None,
     source_image_b64: Optional[str] = None,
+    negative_prompt: Optional[str] = None,
     progress_callback=None,
     progress_context: Optional[Dict[str, Any]] = None,
 ) -> str:
@@ -692,6 +695,7 @@ async def render_local_image_b64_async(
             source_image_b64,
             aspect_ratio,
             image_size,
+            negative_prompt,
             progress_callback,
             progress_context,
         )
@@ -700,6 +704,7 @@ async def render_local_image_b64_async(
         prompt,
         aspect_ratio,
         image_size,
+        negative_prompt,
         progress_callback,
         progress_context,
     )

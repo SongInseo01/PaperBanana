@@ -23,7 +23,7 @@ import base64, io, asyncio, re
 import matplotlib.pyplot as plt
 from PIL import Image
 
-from utils import generation_utils, image_utils, local_image_backends
+from utils import generation_utils, image_utils, local_image_backends, render_prompt_utils
 from .base_agent import BaseAgent
 
 
@@ -103,6 +103,110 @@ class VisualizerAgent(BaseAgent):
         if self.process_executor:
             self.process_executor.shutdown(wait=True)
 
+    def _content_excerpt(self, raw_content: Any, max_chars: int = 1200) -> str:
+        if isinstance(raw_content, (dict, list)):
+            raw_content = str(raw_content)
+        text = render_prompt_utils.clean_text(raw_content)
+        if len(text) <= max_chars:
+            return text
+        shortened = text[: max_chars - 3].rsplit(" ", 1)[0].rstrip(",;:- ")
+        return f"{shortened}..."
+
+    def _critic_suggestions_for_desc_key(self, data: Dict[str, Any], desc_key: str, task_name: str) -> str:
+        critic_prefix = f"target_{task_name}_critic_desc"
+        if not desc_key.startswith(critic_prefix):
+            return ""
+        round_idx = int(desc_key.split("critic_desc", 1)[1])
+        return data.get(f"target_{task_name}_critic_suggestions{round_idx}", "")
+
+    async def _build_local_render_prompt(
+        self,
+        data: Dict[str, Any],
+        desc_key: str,
+        task_name: str,
+        source_image_b64: str | None,
+    ) -> tuple[str, str]:
+        prompt_key = f"{desc_key}_render_prompt"
+        negative_key = f"{desc_key}_negative_prompt"
+        if data.get(prompt_key):
+            return data[prompt_key], data.get(negative_key, render_prompt_utils.DEFAULT_NEGATIVE_PROMPT)
+
+        description = data.get(desc_key, "")
+        caption = data.get("visual_intent", "")
+        critic_suggestions = self._critic_suggestions_for_desc_key(data, desc_key, task_name)
+        preserve_existing = bool(source_image_b64)
+        method_excerpt = self._content_excerpt(data.get("content", ""))
+        source_label = desc_key.replace(f"target_{task_name}_", "").replace("_", " ")
+
+        request_text = (
+            "Rewrite the academic figure specification into a short local image-model prompt.\n"
+            "Return exactly two lines and nothing else.\n"
+            "PROMPT: <at most 72 words; semicolon-separated; focus on layout, major components, arrows, "
+            "and only the few labels that must be readable>\n"
+            "AVOID: <at most 24 words; comma-separated bad traits to suppress>\n\n"
+            f"Figure caption: {caption}\n"
+            f"Method excerpt: {method_excerpt}\n"
+            f"Detailed description: {description}\n"
+        )
+        if critic_suggestions and critic_suggestions.strip() != "No changes needed.":
+            request_text += f"Critic fixes: {critic_suggestions}\n"
+        if preserve_existing:
+            request_text += "Editing mode: preserve the current composition and only apply the requested fixes.\n"
+
+        self._emit_status(
+            "detail_update",
+            data,
+            detail_kind="render_prompt",
+            stage="Render Prompt",
+            model=self.exp_config.main_model_name,
+            message=f"Compressing {source_label} into a local render prompt",
+            prompt_chars=len(description or ""),
+        )
+
+        prompt_text = ""
+        negative_prompt = render_prompt_utils.DEFAULT_NEGATIVE_PROMPT
+        try:
+            response_list = await generation_utils.call_model_with_retry_async(
+                model_name=self.exp_config.main_model_name,
+                contents=[{"type": "text", "text": request_text}],
+                config=types.GenerateContentConfig(
+                    system_instruction=LOCAL_RENDER_PROMPT_SYSTEM_PROMPT,
+                    temperature=0.2,
+                    candidate_count=1,
+                    max_output_tokens=400,
+                ),
+                max_attempts=5,
+                retry_delay=5,
+            )
+            prompt_text, avoid_text = render_prompt_utils.parse_render_prompt_response(response_list[0])
+            negative_prompt = render_prompt_utils.merge_negative_prompt(avoid_text)
+        except Exception as exc:
+            print(f"[Visualizer] Render prompt compression failed for {desc_key}: {exc}")
+
+        if not prompt_text:
+            prompt_text, negative_prompt = render_prompt_utils.build_fallback_render_prompt(
+                caption=caption,
+                description=description,
+                critic_suggestions=critic_suggestions,
+                preserve_existing=preserve_existing,
+            )
+
+        data[prompt_key] = prompt_text
+        data[negative_key] = negative_prompt
+        self._emit_status(
+            "detail_update",
+            data,
+            detail_kind="render_prompt",
+            stage="Render Prompt",
+            model=self.exp_config.main_model_name,
+            message=(
+                f"Render prompt ready ({len(prompt_text.split())} words): "
+                f"{render_prompt_utils.preview_text(prompt_text, max_chars=160)}"
+            ),
+            prompt_chars=len(prompt_text),
+        )
+        return prompt_text, negative_prompt
+
     def _resolve_local_source_image_b64(self, data: Dict[str, Any], desc_key: str, task_name: str) -> str | None:
         if desc_key == f"target_{task_name}_stylist_desc0":
             return data.get(f"target_{task_name}_desc0_base64_jpg")
@@ -178,6 +282,14 @@ class VisualizerAgent(BaseAgent):
             if cfg["use_image_generation"]:
                 if local_image_backends.is_local_image_model(self.model_name):
                     source_image_b64 = self._resolve_local_source_image_b64(data, desc_key, task_name)
+                    negative_prompt = None
+                    if task_name == "diagram":
+                        prompt_text, negative_prompt = await self._build_local_render_prompt(
+                            data,
+                            desc_key,
+                            task_name,
+                            source_image_b64,
+                        )
                     stage_label = desc_key.replace(f"target_{task_name}_", "").replace("_", " ")
                     response_list = [
                         await local_image_backends.render_local_image_b64_async(
@@ -185,6 +297,7 @@ class VisualizerAgent(BaseAgent):
                             aspect_ratio=aspect_ratio,
                             image_size=None,
                             source_image_b64=source_image_b64,
+                            negative_prompt=negative_prompt,
                             progress_callback=self.status_callback,
                             progress_context={
                                 "candidate_id": self._candidate_id(data),
@@ -282,6 +395,23 @@ class VisualizerAgent(BaseAgent):
 DIAGRAM_VISUALIZER_AGENT_SYSTEM_PROMPT = """You are an expert scientific diagram illustrator. Generate high-quality scientific diagrams based on user requests."""
 
 PLOT_VISUALIZER_AGENT_SYSTEM_PROMPT = """You are an expert statistical plot illustrator. Write code to generate high-quality statistical plots based on user requests."""
+
+LOCAL_RENDER_PROMPT_SYSTEM_PROMPT = """
+You rewrite verbose academic figure specifications into short prompts for local image generation models.
+
+Rules:
+- Preserve the method logic from the caption and description.
+- Prefer short, concrete semicolon-separated phrases.
+- Mention only the essential layout, major components, arrow flow, and a few short labels.
+- Never include figure titles, caption text, long paragraph text, legends, or decorative filler.
+- If the request is an edit, preserve the existing composition and only apply the requested fixes.
+- PROMPT must be 72 words or fewer.
+- AVOID must be 24 words or fewer.
+
+Output format:
+PROMPT: ...
+AVOID: ...
+"""
 
 
 # !!! Note: If using image generation models, use the following system prompt instead:
